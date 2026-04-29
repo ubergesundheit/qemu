@@ -501,6 +501,16 @@ configureNAT() {
     warn "failed to create bridge. $ADD_ERR --cap-add NET_ADMIN" && return 1
   fi
 
+  # Keep the bridge L2-only: never push frames into the host's iptables /
+  # arptables hooks. Some kernels default these to 1, which causes unicast
+  # replies (e.g. ICMP echo replies) to be dropped between bridge and TAP
+  # while broadcast (DHCP) still works.
+  local flag
+  for flag in nf_call_iptables nf_call_ip6tables nf_call_arptables; do
+    [ -e "/sys/class/net/$VM_NET_BRIDGE/bridge/$flag" ] \
+      && echo 0 > "/sys/class/net/$VM_NET_BRIDGE/bridge/$flag" 2>/dev/null || :
+  done
+
   if ! ip address add "$gateway/24" broadcast "${ip%.*}.255" dev "$VM_NET_BRIDGE"; then
     warn "failed to add IP address pool!" && return 1
   fi
@@ -537,6 +547,15 @@ configureNAT() {
   if ! ip link set dev "$VM_NET_TAP" master "$VM_NET_BRIDGE"; then
     warn "failed to set master bridge!" && return 1
   fi
+
+  # Pre-load the bridge FDB with the VM's MAC pointing at the TAP. Without
+  # this the bridge has to learn the VM's MAC from VM-originated traffic;
+  # any unicast frame addressed to the VM that arrives before the bridge
+  # has learned (e.g. a TCP/ICMP reply that arrives quickly after DHCP
+  # SYN/PING) goes to the wrong port and is silently dropped.
+  bridge fdb add "$VM_NET_MAC" dev "$VM_NET_TAP" master static 2>/dev/null \
+    || bridge fdb replace "$VM_NET_MAC" dev "$VM_NET_TAP" master static 2>/dev/null \
+    || :
 
   if command -v iptables-nft >/dev/null 2>&1 && iptables-nft -V >/dev/null 2>&1; then
     update-alternatives --set iptables /usr/sbin/iptables-nft > /dev/null
